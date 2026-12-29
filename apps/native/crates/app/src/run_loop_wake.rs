@@ -104,7 +104,7 @@ mod tests {
             let _ = tx.send(());
         });
         rx.recv_timeout(limit)
-            .expect("the run loop was never woken");
+            .expect("the run loop was never woken, or the test failed on its thread");
     }
 
     #[test]
@@ -145,8 +145,10 @@ mod tests {
         within(Duration::from_secs(10), || {
             let wake = RunLoopWake::for_this_thread().unwrap();
             let started = Instant::now();
-            wake.wait(Some(Duration::from_millis(10)));
-            assert!(started.elapsed() < Duration::from_secs(5));
+            wake.wait(Some(Duration::from_millis(200)));
+            let waited = started.elapsed();
+            assert!(waited > Duration::from_millis(100), "{waited:?}");
+            assert!(waited < Duration::from_secs(5), "{waited:?}");
         });
     }
 

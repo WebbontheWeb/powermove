@@ -23,10 +23,11 @@ use std::{
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOSTS: Mutex<Vec<Weak<ExtensionHost>>> = Mutex::new(vec![]);
-/// Wakes the main loop of [`run`], which sleeps while no project is open.
+/// Wakes the main loop of [`run`], which sleeps while there is no
+/// extension host to look after.
 static WAKE: Mutex<Option<Arc<RunLoopWake>>> = Mutex::new(None);
-/// How often an open project's extension host is looked at: its pages, batches
-/// and font requests are queues without a wake of their own.
+/// How often a live extension host is looked at: nothing wakes this loop for
+/// its pages, batches and font requests.
 const TURN: Duration = Duration::from_millis(10);
 const PANEL: u64 = 1;
 const EXPORT: &str = "export:";
@@ -320,6 +321,10 @@ pub(crate) fn run(
             pm_text::host::serve(&mut service, broker.take_asks());
             owners.extend(HOSTS.lock().unwrap().drain(..).map(Owner::new));
             owners.retain_mut(Owner::tick);
+        });
+        // A pool of its own: what the turn released (a closed host's web
+        // views) goes now, not after a sleep that can last hours.
+        objc2::rc::autoreleasepool(|_| {
             // An idle helper (one per agent session, for hours) sleeps until
             // a font ask, a new host or the worker's end wakes it.
             wake.wait((!owners.is_empty()).then_some(TURN));
