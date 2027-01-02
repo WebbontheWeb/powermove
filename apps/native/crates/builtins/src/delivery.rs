@@ -465,7 +465,8 @@ pub fn portable_with_extensions(
             }
             // A file the document only names by path is its word alone. Owned
             // as the catalog that found `path` decides it: a document can claim
-            // a version in other ways and still be read from its path.
+            // a version in other ways and still be read from its path. However
+            // the path is written, the file read from it has its last name.
             let text = |field: &str| record.get(field).and_then(pm_model::Value::as_str);
             let owned = record.get("originalVersion").is_some()
                 || project
@@ -474,7 +475,7 @@ pub fn portable_with_extensions(
                     .is_some();
             if !owned
                 && let Some(named) = text("sourcePath").or_else(|| text("path"))
-                && path.ends_with(named)
+                && path.file_name() == Path::new(named).file_name()
             {
                 let file = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
                 if crate::media_import::packable(&file, text("kind"), text("format"), true)
@@ -948,7 +949,7 @@ mod tests {
         for name in ["id_ed25519", "clip.mp4"] {
             std::fs::write(dir.join(name), b"synthetic bytes").unwrap();
         }
-        let export = |file: &str, claimed: bool| {
+        let export = |file: &str, claimed: bool, named: &Path| {
             let path = dir.join(file);
             let mut project = fixture("").document.to_value().unwrap();
             let fields = project.as_object_mut().unwrap();
@@ -956,7 +957,7 @@ mod tests {
             fields.insert(
                 "assets",
                 value(json!({"a":{"name":"Holiday.mp4","kind":"video",
-                "folder":"f","sourcePath":path}})),
+                "folder":"f","sourcePath":named}})),
             );
             fields.insert(
                 "assetFolders",
@@ -969,7 +970,7 @@ mod tests {
                     pm_kernel::media_versions::FIELD,
                     value(json!({"version":1,"owners":{},
                     "baselines":{"a":{"original":"v1",
-                        "descriptor":{"kind":"video","sourcePath":path}}},
+                        "descriptor":{"kind":"video","sourcePath":named}}},
                     "originals":{"v1":{"mime":"video/mp4","length":15,
                         "sha256":pm_kernel::project_io::hash_file(&path).unwrap()}}})),
                 );
@@ -981,8 +982,14 @@ mod tests {
             let originals = BTreeMap::from([("a".into(), path)]);
             portable(&snapshot, &originals, &dest, false, &AtomicBool::new(false))
         };
-        for claimed in [false, true] {
-            let error = export("id_ed25519", claimed).unwrap_err();
+        let absolute = dir.join("id_ed25519");
+        for (claimed, named) in [
+            (false, absolute.as_path()),
+            (true, absolute.as_path()),
+            (false, Path::new("./../id_ed25519")),
+            (false, Path::new(".//id_ed25519")),
+        ] {
+            let error = export("id_ed25519", claimed, named).unwrap_err();
             assert!(
                 error.contains("“Holiday.mp4”") && error.contains("isn’t a media file"),
                 "{error}"
@@ -990,7 +997,7 @@ mod tests {
             assert!(!dir.join("id_ed25519.pmv").exists());
         }
         let opened = pm_kernel::project_io::open_project(
-            &export("clip.mp4", false).unwrap(),
+            &export("clip.mp4", false, &dir.join("clip.mp4")).unwrap(),
             Default::default(),
         )
         .unwrap();
