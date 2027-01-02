@@ -1970,6 +1970,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_transport_stream_is_not_taken_for_source_code() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, packet, sync) in [("a.ts", 188, 0), ("b.MTS", 192, 4), ("c.mts", 188, 0)] {
+            let mut bytes = vec![0; packet * 2];
+            bytes[sync] = 0x47;
+            bytes[packet + sync] = 0x47;
+            let path = root.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!is_typescript(&path), "{name}");
+        }
+        for name in ["d.ts", "e.mts"] {
+            let path = root.path().join(name);
+            std::fs::write(&path, "GET = 1;\n".repeat(40)).unwrap();
+            assert!(is_typescript(&path), "{name}");
+        }
+    }
+
     /// A received project can name any path on this Mac as a clip's original.
     #[test]
     fn an_export_never_packs_a_file_that_is_not_media() {
@@ -1977,7 +1995,13 @@ mod tests {
         let exports = root.path().join("exports");
         let received = root.path().join("received");
         std::fs::create_dir(&received).unwrap();
-        for name in ["id_ed25519", ".env", "settings.json", "source.ts"] {
+        for name in [
+            "id_ed25519",
+            ".env",
+            "settings.json",
+            "source.ts",
+            "source.mts",
+        ] {
             std::fs::write(root.path().join(name), b"synthetic secret").unwrap();
         }
         let mut host = Automation::new(root.path().join("profile"), exports.clone()).unwrap();
@@ -1990,6 +2014,7 @@ mod tests {
             "../settings.json",
             "linked.mp4",
             "../source.ts",
+            "../source.mts",
         ]
         .into_iter()
         .enumerate()
@@ -2407,21 +2432,20 @@ fn is_lut(path: &std::path::Path, length: u64, format: Option<&str>) -> bool {
         })
 }
 
-/// Whether a `.ts` file is source code: a video transport stream starts each
-/// 188-byte packet with the same byte.
+/// Whether a `.ts` or `.mts` file is source code: a video transport stream
+/// starts each packet with the same byte, a camcorder's after a 4-byte time.
 fn is_typescript(path: &std::path::Path) -> bool {
     use std::io::Read;
-    const PACKET: usize = 188;
     if !path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("ts"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts"))
     {
         return false;
     }
-    let mut start = [0; PACKET + 1];
-    !std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut start).is_ok())
-        || start[0] != 0x47
-        || start[PACKET] != 0x47
+    let mut start = vec![];
+    let read = std::fs::File::open(path).and_then(|file| file.take(197).read_to_end(&mut start));
+    let synced = |at: usize| start.get(at) == Some(&0x47);
+    read.is_err() || !(synced(0) && synced(188) || synced(4) && synced(196))
 }
 
 /// The length of a file whose bytes are on this Mac: a cloud placeholder would
