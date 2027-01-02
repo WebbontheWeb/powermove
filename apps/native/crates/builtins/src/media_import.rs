@@ -144,6 +144,44 @@ pub fn classify(path: &Path) -> Option<(&'static str, String)> {
     kind(path).map(|kind| (kind, mime(path, kind)))
 }
 
+/// What the file a project names as an asset's original is, when it may be
+/// packed into an exported project: one of a kind Import Media takes, or one
+/// that reads as the LUT its asset (`kind`, `format`) says it is. The path is
+/// the document's word, and a document can come from someone else.
+/// `readable`: its contents can be read without downloading them.
+pub fn packable(
+    file: &Path,
+    kind: Option<&str>,
+    format: Option<&str>,
+    readable: bool,
+) -> Option<(&'static str, String)> {
+    // A LUT is kept under its hash, so what it holds says what it is.
+    if kind == Some("lut") {
+        return (!readable || is_lut(file, format)).then(|| ("lut", "text/plain".into()));
+    }
+    classify(file).filter(|_| !readable || !is_typescript(file))
+}
+
+fn is_lut(path: &Path, format: Option<&str>) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() <= pm_color::lut::MAX_FILE_BYTES)
+        && std::fs::read_to_string(path).is_ok_and(|text| {
+            pm_color::lut::CubeLut::parse_format(format.unwrap_or("cube"), &text).is_ok()
+        })
+}
+
+/// Whether a `.ts` or `.mts` file is source code: a video transport stream
+/// starts each packet with the same byte, a camcorder's after a 4-byte time.
+fn is_typescript(path: &Path) -> bool {
+    use std::io::Read;
+    if !matches!(extension(path).as_str(), "ts" | "mts") {
+        return false;
+    }
+    let mut start = vec![];
+    let read = std::fs::File::open(path).and_then(|file| file.take(197).read_to_end(&mut start));
+    let synced = |at: usize| start.get(at) == Some(&0x47);
+    read.is_err() || !(synced(0) && synced(188) || synced(4) && synced(196))
+}
+
 /// Folders expand to their media, recursively and in name order.
 pub fn expand(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out = vec![];
@@ -2714,6 +2752,24 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn a_transport_stream_is_not_taken_for_source_code() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, packet, sync) in [("a.ts", 188, 0), ("b.MTS", 192, 4), ("c.mts", 188, 0)] {
+            let mut bytes = vec![0; packet * 2];
+            bytes[sync] = 0x47;
+            bytes[packet + sync] = 0x47;
+            let path = root.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!is_typescript(&path), "{name}");
+        }
+        for name in ["d.ts", "e.mts"] {
+            let path = root.path().join(name);
+            std::fs::write(&path, "GET = 1;\n".repeat(40)).unwrap();
+            assert!(is_typescript(&path), "{name}");
+        }
+    }
+
     #[test]
     fn linked_folders_discover_models_and_report_unsupported_new_files() {
         let f = fixture();

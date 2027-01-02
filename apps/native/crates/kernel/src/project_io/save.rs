@@ -617,6 +617,37 @@ impl SavePlan {
         self.media.push(entry);
     }
 
+    /// Leaves the folders on this Mac that the project follows out of the
+    /// file: it holds its media, so following them would describe files it no
+    /// longer reads, and would mean nothing where it is opened next. The
+    /// folders themselves stay, with what is in them.
+    pub fn drop_folder_links(&mut self) {
+        use pm_model::{NodeKind, Patch, PathPart};
+        let folders = self.root().and_then(|root| root.get("assetFolders"));
+        let Some(NodeKind::Object(folders)) = folders.map(pm_model::Node::kind) else {
+            return;
+        };
+        let links: Vec<_> = folders
+            .iter()
+            .filter(|(_, folder)| folder.get("link").is_some())
+            .map(|(id, _)| {
+                Patch::delete([
+                    PathPart::Key("assetFolders".into()),
+                    PathPart::Key(id.clone()),
+                    PathPart::Key("link".into()),
+                ])
+            })
+            .collect();
+        if links.is_empty() {
+            return;
+        }
+        let mut document = (*self.document).clone();
+        match document.apply(&links) {
+            Ok(_) => self.document = Arc::new(document),
+            Err(error) => debug_assert!(false, "{error:?}"),
+        }
+    }
+
     pub fn destination(&self) -> &Path {
         &self.destination
     }

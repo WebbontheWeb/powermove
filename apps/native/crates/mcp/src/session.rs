@@ -2347,8 +2347,16 @@ impl McpSession {
                     json!({"selection":{"layers":session.focus},"scope":"agent"})
                 })
             }
-            "save_project" => host.save_project(&id),
-            "export_project" => host.export_project_named(&id, args["name"].as_str()),
+            "save_project" | "export_project" => {
+                let save = if name == "save_project" {
+                    host.prepare_save(&id)?
+                } else {
+                    let write = host.prepare_project_file(&id, args["name"].as_str())?;
+                    crate::automation::ProjectSave::Write(Box::new(write))
+                };
+                drop(host);
+                Automation::finish_save_unlocked(&self.host, save)
+            }
             "apply_commands" | "edit_layer_strips" | "edit_video" | "edit_3d" => {
                 let expected = self.aero_revision.unwrap_or_else(|| {
                     session.transaction.as_ref().map_or(session.baseline, |t| t.revision)

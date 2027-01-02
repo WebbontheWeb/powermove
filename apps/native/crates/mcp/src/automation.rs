@@ -1615,6 +1615,39 @@ impl Automation {
             .join(format!("{:016x}.json", h.finish()))
     }
     pub fn save_project(&mut self, id: &str) -> Result<Value> {
+        let save = self.prepare_save(id)?;
+        self.finish_save(save)
+    }
+
+    fn finish_save(&mut self, save: ProjectSave) -> Result<Value> {
+        let (id, result) = save.run();
+        if let Some(id) = id
+            && result.is_ok()
+        {
+            self.emit(&id, "saved");
+        }
+        result
+    }
+
+    /// As [`Self::finish_save`], with the host free while the media is copied:
+    /// a linked folder can hold hundreds of gigabytes, and the host answers
+    /// every other agent call.
+    pub(crate) fn finish_save_unlocked(
+        host: &std::sync::Mutex<Automation>,
+        save: ProjectSave,
+    ) -> Result<Value> {
+        let (id, result) = save.run();
+        if let Some(id) = id
+            && result.is_ok()
+            && let Ok(mut host) = host.lock()
+        {
+            host.emit(&id, "saved");
+        }
+        result
+    }
+
+    /// Saves a project in place, or freezes the file to write instead.
+    pub(crate) fn prepare_save(&mut self, id: &str) -> Result<ProjectSave> {
         // Pinned main c7f46a056 mcp-project-tools.ts checks filePath before
         // exporting: an associated working file saves like Cmd-S, retaining
         // external links even when their originals are currently offline.
@@ -1625,7 +1658,7 @@ impl Automation {
                 None => self.save_library(id)?,
             }
             self.emit(id, "saved");
-            return Ok(json!({"path":path,"projectId":id}));
+            return Ok(ProjectSave::Done(json!({"path":path,"projectId":id})));
         }
         // A library project that carries its source's path (recovered or
         // brought in) has no working file to save in place: it saves into
@@ -1636,17 +1669,13 @@ impl Automation {
             if library {
                 self.emit(id, "saved");
             }
-            let mut out = self.export_project(id).map_err(|mut error| {
-                if library {
-                    error.message =
-                        format!("The project was saved in the library. {}", error.message);
-                }
-                error
-            })?;
-            out["savedInLibrary"] = json!(library);
-            return Ok(out);
+            let mut write = self.prepare_project_file(id, None)?;
+            write.library = Some(library);
+            return Ok(ProjectSave::Write(Box::new(write)));
         }
-        self.export_project(id)
+        Ok(ProjectSave::Write(Box::new(
+            self.prepare_project_file(id, None)?,
+        )))
     }
 
     /// The file a project saves to in place, as Cmd-S decides: a file
@@ -1674,6 +1703,16 @@ impl Automation {
     }
     /// The export, its file named `name` when given (else the project's).
     pub fn export_project_named(&mut self, id: &str, name: Option<&str>) -> Result<Value> {
+        let write = self.prepare_project_file(id, name)?;
+        self.finish_save(ProjectSave::Write(Box::new(write)))
+    }
+
+    /// Freezes a project and where its file goes; what is left needs no host.
+    pub(crate) fn prepare_project_file(
+        &mut self,
+        id: &str,
+        name: Option<&str>,
+    ) -> Result<ProjectWrite> {
         let view = self.original_view(id)?;
         std::fs::create_dir_all(&self.exports)?;
         let identity = self.project_identity(id)?;
@@ -1713,17 +1752,16 @@ impl Automation {
             .app()
             .map(|host| host.project_extensions(plan.doc_id))
             .unwrap_or_default();
-        let result = write_project_file(
+        Ok(ProjectWrite {
             plan,
-            id,
-            &path,
-            view.path.as_deref(),
-            &self.state(),
-            &self.profile,
-            &scope,
-        )?;
-        self.emit(id, "saved");
-        Ok(result)
+            id: id.into(),
+            path,
+            source: view.path,
+            state: (*self.state()).clone(),
+            profile: self.profile.clone(),
+            scope,
+            library: None,
+        })
     }
     pub fn library_action(&mut self, call: ShellCall) -> Result<ShellReply> {
         self.shell(call)
@@ -1861,6 +1899,13 @@ mod tests {
             })
             .unwrap();
         host.adopt(reply).unwrap();
+        let revision = host.revision("demo").unwrap();
+        let added = pm_kernel::MediaCommand::AddAsset {
+            asset_id: "added".into(),
+            asset: pm_model::json::parse(r#"{"name":"Added","kind":"image"}"#).unwrap(),
+        };
+        host.apply_commands("demo", vec![added.into()], "Add", Origin::Mcp, revision, 1)
+            .unwrap();
         for saved in [
             host.export_project("demo").unwrap(),
             host.save_project("demo").unwrap(),
@@ -1884,6 +1929,22 @@ mod tests {
                 "{}",
                 kept("mislabelled")
             );
+            // It holds its media, so it follows no folder; its Undo still works.
+            let mut store = pm_kernel::DocumentStore::open(opened);
+            let state = |store: &pm_kernel::DocumentStore| {
+                let snapshot = store.snapshot();
+                let root = snapshot.root().unwrap();
+                let folder = root.get("assetFolders").unwrap().get("f").unwrap();
+                let added = root.get("assets").unwrap().get("added").is_some();
+                (
+                    folder.get("name").is_some(),
+                    folder.get("link").is_some(),
+                    added,
+                )
+            };
+            assert_eq!(state(&store), (true, false, true));
+            store.undo().unwrap();
+            assert_eq!(state(&store), (true, false, false));
         }
         // The project itself still reads its files in place.
         let Backend::Owned(kernel) = &host.backend else {
@@ -1920,6 +1981,40 @@ mod tests {
         assert_eq!(error.code, "media_offline");
         assert!(error.message.contains("“Take 1”"), "{error}");
         assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 0);
+    }
+
+    /// Copying a large folder must not hold up every other agent call.
+    #[test]
+    fn a_project_file_is_written_while_the_host_is_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let exports = root.path().join("exports");
+        let mut host = Automation::new(root.path().join("profile"), exports.clone()).unwrap();
+        let project = host.create_project(&json!({"name":"Synthetic"})).unwrap();
+        let id = project["projectId"].as_str().unwrap();
+        let write = host.prepare_project_file(id, None).unwrap();
+        let host = std::sync::Mutex::new(host);
+        std::thread::scope(|scope| {
+            let busy = host.lock().unwrap();
+            let save = ProjectSave::Write(Box::new(write));
+            let writing = scope.spawn(|| Automation::finish_save_unlocked(&host, save));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let written = || {
+                let files = std::fs::read_dir(&exports).unwrap().flatten();
+                files
+                    .filter(|f| f.path().extension().is_some_and(|e| e == "pmv"))
+                    .count()
+            };
+            while written() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the write waited for the host"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            drop(busy);
+            let saved = writing.join().unwrap().unwrap();
+            assert!(std::path::Path::new(saved["path"].as_str().unwrap()).is_file());
+        });
     }
 
     /// An imported LUT is kept in the archive under its hash, with no extension
@@ -1967,24 +2062,6 @@ mod tests {
             let out = root.path().join("out");
             opened.file.media.get("l").unwrap().copy_to(&out).unwrap();
             assert_eq!(std::fs::read_to_string(out).unwrap(), cube);
-        }
-    }
-
-    #[test]
-    fn a_transport_stream_is_not_taken_for_source_code() {
-        let root = tempfile::tempdir().unwrap();
-        for (name, packet, sync) in [("a.ts", 188, 0), ("b.MTS", 192, 4), ("c.mts", 188, 0)] {
-            let mut bytes = vec![0; packet * 2];
-            bytes[sync] = 0x47;
-            bytes[packet + sync] = 0x47;
-            let path = root.path().join(name);
-            std::fs::write(&path, bytes).unwrap();
-            assert!(!is_typescript(&path), "{name}");
-        }
-        for name in ["d.ts", "e.mts"] {
-            let path = root.path().join(name);
-            std::fs::write(&path, "GET = 1;\n".repeat(40)).unwrap();
-            assert!(is_typescript(&path), "{name}");
         }
     }
 
@@ -2291,6 +2368,59 @@ impl ActorAutomation {
 #[path = "layout_tests.rs"]
 mod layout_tests;
 
+/// A project file ready to write: all it takes is frozen.
+pub(crate) struct ProjectWrite {
+    plan: pm_kernel::SavePlan,
+    id: String,
+    path: PathBuf,
+    source: Option<PathBuf>,
+    state: StateSnapshot,
+    profile: PathBuf,
+    scope: crate::app_host::ProjectExtensions,
+    /// `save_project`: whether the library has the project too.
+    library: Option<bool>,
+}
+
+/// What an agent's save comes to.
+pub(crate) enum ProjectSave {
+    /// It was saved in place.
+    Done(Value),
+    /// It goes into a file of its own.
+    Write(Box<ProjectWrite>),
+}
+
+impl ProjectSave {
+    /// The result, and the project whose file was written. Copies its media.
+    fn run(self) -> (Option<String>, Result<Value>) {
+        let write = match self {
+            Self::Done(result) => return (None, Ok(result)),
+            Self::Write(write) => *write,
+        };
+        let library = write.library;
+        let result = write_project_file(
+            write.plan,
+            &write.id,
+            &write.path,
+            write.source.as_deref(),
+            &write.state,
+            &write.profile,
+            &write.scope,
+        );
+        let result = match (result, library) {
+            (Ok(mut saved), Some(library)) => {
+                saved["savedInLibrary"] = json!(library);
+                Ok(saved)
+            }
+            (Err(mut error), Some(true)) => {
+                error.message = format!("The project was saved in the library. {}", error.message);
+                Err(error)
+            }
+            (result, _) => result,
+        };
+        (Some(write.id), result)
+    }
+}
+
 /// Embeds the originals the project reads in place and only names by path (a
 /// linked folder's files): the store keeps no media entry for them, so the
 /// export would leave them out. `source` is the project's own file, which a
@@ -2301,10 +2431,12 @@ mod layout_tests;
 /// a file of a kind Import Media takes, or one that reads as a LUT, is packed,
 /// so a project that names a private key or a settings file can't carry it out
 /// in its own export.
+///
+/// Answers the packed models the plan reads: keep them until it has run.
 fn embed_linked_originals(
     plan: &mut pm_kernel::SavePlan,
     source: Option<&std::path::Path>,
-) -> Result<()> {
+) -> Result<Vec<tempfile::NamedTempFile>> {
     use pm_kernel::{
         media_versions,
         project_io::{MediaEntry, MediaSource},
@@ -2313,6 +2445,7 @@ fn embed_linked_originals(
     let mut found = vec![];
     let mut missing = vec![];
     let mut refused = None;
+    let mut packed = vec![];
     if let Some(root) = plan.root()
         && let Some(NodeKind::Object(assets)) = root.get("assets").map(pm_model::Node::kind)
     {
@@ -2346,29 +2479,35 @@ fn embed_linked_originals(
             // that is gone keeps its path and is offline below.
             let file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             let length = local_length(&file);
-            // A LUT is kept under its hash, so what it holds says what it is.
-            let lut = text("kind") == Some("lut");
-            let kind = if lut {
-                length
-                    .is_none_or(|length| is_lut(&file, length, text("format")))
-                    .then(|| ("lut", "text/plain".to_owned()))
-            } else {
-                pm_builtins::media_import::classify(&file)
-                    .filter(|_| length.is_none() || !is_typescript(&file))
-            };
+            let kind = pm_builtins::media_import::packable(
+                &file,
+                text("kind"),
+                text("format"),
+                length.is_some(),
+            );
             let Some((kind, mime)) = kind else {
                 refused.get_or_insert((text("name").unwrap_or(&key).to_owned(), file));
                 continue;
             };
             let bytes = if kind == "model" {
-                // Its textures and buffers go with it, in one packed file.
+                // Its textures and buffers go with it, in one packed file, kept
+                // on disk until the export is written.
                 length
                     .and_then(|_| pm_scene3d::import::path::prepare(&path).ok())
-                    .map(|model| {
+                    .map(|model| -> Result<_> {
                         let mime = pm_builtins::media_import::classify(model.name.as_ref())
                             .map_or(mime, |(_, mime)| mime);
-                        (MediaSource::Memory(model.bytes.into()), mime)
+                        let mut file = tempfile::NamedTempFile::new()?;
+                        std::io::Write::write_all(&mut file, &model.bytes)?;
+                        let source = MediaSource::File {
+                            path: file.path().to_owned(),
+                            length: model.bytes.len() as u64,
+                            sha256: None,
+                        };
+                        packed.push(file);
+                        Ok((source, mime))
                     })
+                    .transpose()?
             } else {
                 length.map(|length| {
                     let source = MediaSource::File {
@@ -2421,31 +2560,7 @@ fn embed_linked_originals(
     for entry in found {
         plan.embed_original(entry);
     }
-    Ok(())
-}
-
-/// Whether a file reads as the LUT its asset says it is.
-fn is_lut(path: &std::path::Path, length: u64, format: Option<&str>) -> bool {
-    length <= pm_color::lut::MAX_FILE_BYTES
-        && std::fs::read_to_string(path).is_ok_and(|text| {
-            pm_color::lut::CubeLut::parse_format(format.unwrap_or("cube"), &text).is_ok()
-        })
-}
-
-/// Whether a `.ts` or `.mts` file is source code: a video transport stream
-/// starts each packet with the same byte, a camcorder's after a 4-byte time.
-fn is_typescript(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("mts"))
-    {
-        return false;
-    }
-    let mut start = vec![];
-    let read = std::fs::File::open(path).and_then(|file| file.take(197).read_to_end(&mut start));
-    let synced = |at: usize| start.get(at) == Some(&0x47);
-    read.is_err() || !(synced(0) && synced(188) || synced(4) && synced(196))
+    Ok(packed)
 }
 
 /// The length of a file whose bytes are on this Mac: a cloud placeholder would
@@ -2481,7 +2596,8 @@ pub(crate) fn write_project_file(
         })
         .unwrap_or_default();
     bundle.add_to(&mut plan).map_err(Error::invalid)?;
-    embed_linked_originals(&mut plan, source)?;
+    let _packed = embed_linked_originals(&mut plan, source)?;
+    plan.drop_folder_links();
     let receipt = plan.run().map_err(Error::kernel)?;
     if !receipt.unavailable_links.is_empty() {
         return Err(Error::unavailable(

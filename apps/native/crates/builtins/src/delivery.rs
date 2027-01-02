@@ -463,6 +463,24 @@ pub fn portable_with_extensions(
             if !metadata.is_file() {
                 return Err(format!("Original media is not a file: {key}"));
             }
+            // A file the document only names by path is its word alone.
+            let text = |field: &str| record.get(field).and_then(pm_model::Value::as_str);
+            if pm_kernel::media_versions::version_of(&project, &key).is_none()
+                && let Some(named) = text("sourcePath").or_else(|| text("path"))
+                && path.ends_with(named)
+            {
+                let file = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+                if crate::media_import::packable(&file, text("kind"), text("format"), true)
+                    .is_none()
+                {
+                    return Err(format!(
+                        "“{}” names {} as its original, which isn’t a media file. Remove it from \
+                         the project or relink it, then try again.",
+                        text("name").unwrap_or(&key),
+                        file.display()
+                    ));
+                }
+            }
             // Reopening verifies a retained original by MIME type as well as
             // length and hash. An imported asset may only name its version.
             let retained = pm_kernel::media_versions::version_of(&project, &key).and_then(|version| {
@@ -502,6 +520,7 @@ pub fn portable_with_extensions(
             SaveOptions::default(),
         )
         .map_err(|e| e.to_string())?;
+    plan.drop_folder_links();
     add_extensions(&mut plan)?;
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".into());
@@ -914,6 +933,53 @@ mod tests {
             .map(|e| std::fs::read(e.unwrap().path()).unwrap())
             .collect();
         assert_eq!(archived, vec![b"the last export".to_vec()]);
+    }
+    #[test]
+    fn portable_packs_only_media_by_path_and_no_folder_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        for name in ["id_ed25519", "clip.mp4"] {
+            std::fs::write(dir.join(name), b"synthetic bytes").unwrap();
+        }
+        let export = |file: &str| {
+            let path = dir.join(file);
+            let mut project = fixture("").document.to_value().unwrap();
+            let fields = project.as_object_mut().unwrap();
+            let value = |v: Value| pm_model::json::parse(&v.to_string()).unwrap();
+            fields.insert(
+                "assets",
+                value(json!({"a":{"name":"Holiday.mp4","kind":"video",
+                "folder":"f","sourcePath":path}})),
+            );
+            fields.insert(
+                "assetFolders",
+                value(json!({"f":{"id":"f","name":"Footage",
+                "parent":null,"link":{"path":dir}}})),
+            );
+            let snapshot = DocumentStore::new_untitled(project).snapshot();
+            let dest = dir.join(format!("{file}.pmv"));
+            let originals = BTreeMap::from([("a".into(), path)]);
+            portable(&snapshot, &originals, &dest, false, &AtomicBool::new(false))
+        };
+        let error = export("id_ed25519").unwrap_err();
+        assert!(
+            error.contains("“Holiday.mp4”") && error.contains("isn’t a media file"),
+            "{error}"
+        );
+        assert!(!dir.join("id_ed25519.pmv").exists());
+        let opened =
+            pm_kernel::project_io::open_project(&export("clip.mp4").unwrap(), Default::default())
+                .unwrap();
+        assert!(opened.file.media.get("a").is_some());
+        let root = DocumentStore::open(opened).snapshot();
+        let folder = root
+            .root()
+            .unwrap()
+            .get("assetFolders")
+            .unwrap()
+            .get("f")
+            .unwrap();
+        assert!(folder.get("name").is_some() && folder.get("link").is_none());
     }
     #[test]
     fn portable_keeps_the_imported_original_online_after_reopening() {
