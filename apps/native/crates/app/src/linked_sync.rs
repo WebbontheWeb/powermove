@@ -26,6 +26,8 @@ pub struct Sync {
     waiting: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
     /// Those the person was asked about since the project was opened.
     asked: BTreeSet<std::path::PathBuf>,
+    /// A question is showing.
+    asking: bool,
 }
 impl Drop for Sync {
     fn drop(&mut self) {
@@ -233,11 +235,21 @@ impl Sync {
         changed
     }
 
-    /// The folders to ask the person about now, each once.
+    /// The folders to ask the person about now, each once, and no more than
+    /// one question can show: an answer covers only what it named.
     fn to_ask(&mut self) -> Vec<std::path::PathBuf> {
+        if self.asking {
+            return vec![];
+        }
         let waiting = self.waiting.lock().map(|w| w.clone()).unwrap_or_default();
-        let new = waiting.into_iter().filter(|f| self.asked.insert(f.clone()));
-        new.collect()
+        let new: Vec<_> = waiting
+            .into_iter()
+            .filter(|folder| !self.asked.contains(folder))
+            .take(ASKED_AT_ONCE)
+            .collect();
+        self.asked.extend(new.iter().cloned());
+        self.asking = !new.is_empty();
+        new
     }
 
     /// Starts again at the next [`update`](Self::update), with what the
@@ -248,23 +260,26 @@ impl Sync {
     }
 }
 
+const ASKED_AT_ONCE: usize = 5;
+
 /// The question before a project follows folders that were not linked on this
-/// Mac. True: Follow.
+/// Mac. True: Follow. The project's name is someone else's words: it can't
+/// pass for a line of the question.
 fn follow_alert(project: &str, folders: &[std::path::PathBuf]) -> crate::alert::Alert<bool> {
     use crate::alert::{Alert, Button};
-    const LISTED: usize = 5;
+    let plain = |text: &str| -> String {
+        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}');
+        text.replace(breaks, " ")
+    };
+    let project: String = plain(project).chars().take(80).collect();
     let (title, them) = match folders.len() {
         1 => ("Follow this folder?".to_owned(), "it"),
         n => (format!("Follow these {n} folders?"), "them"),
     };
-    let mut list: Vec<_> = folders
+    let list: Vec<_> = folders
         .iter()
-        .take(LISTED)
-        .map(|folder| folder.display().to_string())
+        .map(|folder| plain(&folder.to_string_lossy()))
         .collect();
-    if folders.len() > LISTED {
-        list.push(format!("and {} more", folders.len() - LISTED));
-    }
     Alert::new(
         title,
         format!(
@@ -347,19 +362,23 @@ impl crate::session::Controller {
         let answer = follow_alert(name, &folders).background_sheet(&self.host.borrow().window, cx);
         let profile = self.profile.clone();
         cx.spawn(async move |this, cx| {
-            if answer.recv().await != Ok(Some(true)) {
-                return;
-            }
-            let added = cx
-                .background_executor()
-                .spawn(async move { Approved::add(&profile, &folders) })
-                .await;
+            let follow = answer.recv().await == Ok(Some(true));
+            let added = if follow {
+                cx.background_executor()
+                    .spawn(async move { Approved::add(&profile, &folders).map(drop) })
+                    .await
+            } else {
+                Ok(())
+            };
             let _ = this.update(cx, |v, cx| {
                 if let Err(error) = added {
                     v.message = format!("The folder can’t be followed: {error}");
                     v.errors.borrow_mut().push("Import", &v.message);
                 }
-                v.linked_sync.restart();
+                v.linked_sync.asking = false;
+                if follow {
+                    v.linked_sync.restart();
+                }
                 v.poll_linked_sync(cx);
             });
         })
@@ -541,16 +560,32 @@ mod worker_tests {
 
     #[test]
     fn the_question_names_the_project_and_its_folders() {
-        let folders: Vec<_> = (0..7).map(|n| format!("/synthetic/{n}").into()).collect();
-        let alert = follow_alert("Received", &folders);
-        assert_eq!(alert.message, "Follow these 7 folders?");
-        assert!(
-            alert
-                .informative
-                .contains("“Received” is linked to:\n/synthetic/0\n")
-        );
-        assert!(alert.informative.contains("/synthetic/4\nand 2 more\n"));
+        let folders: Vec<_> = (0..ASKED_AT_ONCE)
+            .map(|n| format!("/synthetic/{n}").into())
+            .collect();
+        let alert = follow_alert("Received\n/synthetic/harmless", &folders);
+        assert_eq!(alert.message, "Follow these 5 folders?");
+        let first = "“Received /synthetic/harmless” is linked to:\n/synthetic/0\n";
+        assert!(alert.informative.starts_with(first));
+        for folder in &folders {
+            assert!(alert.informative.contains(&*folder.to_string_lossy()));
+        }
         assert_eq!(alert.labels(), ["Not Now", "Follow"]);
         assert!(alert.buttons[0].default, "Return follows nothing");
+    }
+
+    #[test]
+    fn an_answer_covers_only_the_folders_it_named() {
+        let named = |n: std::ops::Range<usize>| -> Vec<std::path::PathBuf> {
+            n.map(|n| format!("/synthetic/{n}").into()).collect()
+        };
+        let mut sync = Sync::default();
+        *sync.waiting.lock().unwrap() = named(0..7);
+        assert_eq!(sync.to_ask(), named(0..5));
+        assert!(sync.to_ask().is_empty(), "one question at a time");
+        sync.asking = false;
+        assert_eq!(sync.to_ask(), named(5..7));
+        sync.asking = false;
+        assert!(sync.to_ask().is_empty(), "each folder once");
     }
 }

@@ -413,6 +413,8 @@ pub struct Builtins {
     speech_published: std::sync::atomic::AtomicU64,
     parts_published: std::sync::atomic::AtomicU64,
     known_assets: Mutex<std::collections::BTreeSet<String>>,
+    /// How each linked folder stands. A panel can open after it was last said.
+    folder_sync: Mutex<BTreeMap<String, pm_panel_media::FolderSync>>,
     /// What each Store extension in this window may call (`confine_store`).
     store_admission: Mutex<Option<StoreAdmissions>>,
 }
@@ -2116,6 +2118,7 @@ impl Builtins {
             // A Settings mounted from here on reads the store as it is.
             speech_published: crate::speech::revision().into(),
             parts_published: part_organizer::revision().into(),
+            folder_sync: Mutex::default(),
             known_assets: Mutex::new(
                 broker.kernel.published(project).map(|p| opened_assets(&p)).unwrap_or_default(),
             ),
@@ -3021,6 +3024,7 @@ impl Builtins {
                 }
             }
         }
+        let folders = self.folder_sync.shared().clone();
         for entry in self.broker.all_entries() {
             let backend = entry.shared().backend.clone();
             let mut backend = backend.shared();
@@ -3031,7 +3035,7 @@ impl Builtins {
                 }
             }
             let mut observed = observed.clone();
-            observed.folders = backend.native.media_runtime.folders.clone();
+            observed.folders.clone_from(&folders);
             if backend.native.media_runtime != observed {
                 backend.native.media_runtime = observed.clone();
                 backend.native.media_sequence += 1;
@@ -5278,6 +5282,7 @@ impl Builtins {
                 }
             }
         }
+        self.folder_sync.shared().clone_from(&folders);
         for entry in self.broker.all_entries() {
             let backend = entry.shared().backend.clone();
             let mut backend = backend.shared();
