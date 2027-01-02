@@ -1636,7 +1636,13 @@ impl Automation {
             if library {
                 self.emit(id, "saved");
             }
-            let mut out = self.export_project(id)?;
+            let mut out = self.export_project(id).map_err(|mut error| {
+                if library {
+                    error.message =
+                        format!("The project was saved in the library. {}", error.message);
+                }
+                error
+            })?;
             out["savedInLibrary"] = json!(library);
             return Ok(out);
         }
@@ -1871,6 +1877,13 @@ mod tests {
             assert_eq!(bytes("unused"), b"second linked original");
             assert!(!bytes("triangle").is_empty());
             assert_eq!(bytes("mislabelled"), bytes("triangle"), "the file decides");
+            let kept = |id: &str| opened.file.media.get(id).unwrap().media_type.to_string();
+            assert_eq!(kept("used"), "video/mp4");
+            assert!(
+                kept("mislabelled").starts_with("model/"),
+                "{}",
+                kept("mislabelled")
+            );
         }
         // The project itself still reads its files in place.
         let Backend::Owned(kernel) = &host.backend else {
@@ -1888,6 +1901,75 @@ mod tests {
         assert_eq!(written(), before);
     }
 
+    /// A clip whose kept copy is gone is offline: what its old path holds now
+    /// may be another take.
+    #[test]
+    fn an_export_names_a_kept_original_that_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let now = root.path().join("take.mp4");
+        std::fs::write(&now, b"another take").unwrap();
+        let project = json!({"name":"Kept","id":"kept","compId":"root","w":32,"h":32,"dur":1,
+            "fps":30,"layers":[],"assets":{"a":{"id":"a","name":"Take 1","kind":"video",
+            "originalVersion":"gone","sourcePath":now}}});
+        let file = root.path().join("kept.pmv");
+        std::fs::write(&file, project.to_string()).unwrap();
+        let exports = root.path().join("exports");
+        let mut host = Automation::new(root.path().join("profile"), exports.clone()).unwrap();
+        host.open_file("kept", file).unwrap();
+        let error = host.export_project("kept").unwrap_err();
+        assert_eq!(error.code, "media_offline");
+        assert!(error.message.contains("“Take 1”"), "{error}");
+        assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 0);
+    }
+
+    /// An imported LUT is kept in the archive under its hash, with no extension
+    /// and no media entry: only its path says where it is.
+    #[test]
+    fn an_export_packs_an_imported_lut() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("Warm.cube");
+        let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        std::fs::write(&source, cube).unwrap();
+        let profile = root.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let retained = pm_kernel::media_archive::Archive::open(&profile)
+            .unwrap()
+            .retain_path(
+                &source,
+                "text/plain",
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap()
+            .path();
+        assert!(retained.extension().is_none());
+        let mut host = Automation::new(profile, root.path().join("exports")).unwrap();
+        for (id, path, packed) in [
+            ("good", &retained, true),
+            ("bad", &root.path().join("key"), false),
+        ] {
+            if !packed {
+                std::fs::write(path, "synthetic secret").unwrap();
+            }
+            let project = json!({"name":"Graded","id":id,"compId":"root","w":32,"h":32,"dur":1,
+                "fps":30,"layers":[],"assets":{"l":{"name":"Warm.cube","kind":"lut",
+                "format":"cube","sourcePath":path}}});
+            let file = root.path().join(format!("{id}.pmv"));
+            std::fs::write(&file, project.to_string()).unwrap();
+            host.open_file(id, file).unwrap();
+            let saved = host.export_project(id);
+            if !packed {
+                let error = saved.unwrap_err();
+                assert!(error.message.contains("isn’t a media file"), "{error}");
+                continue;
+            }
+            let path = PathBuf::from(saved.unwrap()["path"].as_str().unwrap());
+            let opened = pm_kernel::project_io::open_project(&path, Default::default()).unwrap();
+            let out = root.path().join("out");
+            opened.file.media.get("l").unwrap().copy_to(&out).unwrap();
+            assert_eq!(std::fs::read_to_string(out).unwrap(), cube);
+        }
+    }
+
     /// A received project can name any path on this Mac as a clip's original.
     #[test]
     fn an_export_never_packs_a_file_that_is_not_media() {
@@ -1895,11 +1977,10 @@ mod tests {
         let exports = root.path().join("exports");
         let received = root.path().join("received");
         std::fs::create_dir(&received).unwrap();
-        for name in ["id_ed25519", ".env", "settings.json"] {
+        for name in ["id_ed25519", ".env", "settings.json", "source.ts"] {
             std::fs::write(root.path().join(name), b"synthetic secret").unwrap();
         }
-        let mut host =
-            Automation::new(root.path().join("profile"), exports.clone()).unwrap();
+        let mut host = Automation::new(root.path().join("profile"), exports.clone()).unwrap();
         let absolute = root.path().join("id_ed25519");
         // A link beside the project, as an unpacked archive can hold.
         std::os::unix::fs::symlink(&absolute, received.join("linked.mp4")).unwrap();
@@ -1908,6 +1989,7 @@ mod tests {
             "../.env",
             "../settings.json",
             "linked.mp4",
+            "../source.ts",
         ]
         .into_iter()
         .enumerate()
@@ -1920,7 +2002,10 @@ mod tests {
             std::fs::write(&file, project.to_string()).unwrap();
             host.open_file(&id, file).unwrap();
             let error = host.export_project(&id).unwrap_err();
-            assert!(error.message.contains("isn’t a media file"), "{path}: {error}");
+            assert!(
+                error.message.contains("isn’t a media file"),
+                "{path}: {error}"
+            );
             assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 0, "{path}");
         }
     }
@@ -2188,8 +2273,9 @@ mod layout_tests;
 /// before anything is written. Resolves as the app's media catalog does.
 ///
 /// The paths are the document's word, and it can come from someone else: only
-/// a file Import Media would take is packed, so a project that names a private
-/// key or a settings file can't carry it out in its own export.
+/// a file of a kind Import Media takes, or one that reads as a LUT, is packed,
+/// so a project that names a private key or a settings file can't carry it out
+/// in its own export.
 fn embed_linked_originals(
     plan: &mut pm_kernel::SavePlan,
     source: Option<&std::path::Path>,
@@ -2210,17 +2296,20 @@ fn embed_linked_originals(
             .and_then(|versions| versions.get("owners"));
         for (id, asset) in assets.iter() {
             let key = id.to_string_lossy();
-            // An asset that owns its bytes is never read from its old path.
-            if plan.embeds(&key)
-                || asset.get("originalVersion").is_some()
-                || owners.and_then(|o| o.get(&key)).is_some()
-            {
+            if plan.embeds(&key) {
                 continue;
             }
             let text = |field: &str| match asset.get(field).map(pm_model::Node::kind) {
                 Some(NodeKind::String(text)) => text.as_str().filter(|text| !text.is_empty()),
                 _ => None,
             };
+            // An asset that owns its bytes is never read from its old path: with
+            // them gone it is offline, whatever that path holds now.
+            if asset.get("originalVersion").is_some() || owners.and_then(|o| o.get(&key)).is_some()
+            {
+                missing.push(text("name").unwrap_or(&key).to_owned());
+                continue;
+            }
             let Some(path) = text("sourcePath").or_else(|| text("path")) else {
                 continue;
             };
@@ -2231,29 +2320,44 @@ fn embed_linked_originals(
             // What a link leads to decides, not the link's own name; a file
             // that is gone keeps its path and is offline below.
             let file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            let Some((kind, _)) = pm_builtins::media_import::classify(&file) else {
+            let length = local_length(&file);
+            // A LUT is kept under its hash, so what it holds says what it is.
+            let lut = text("kind") == Some("lut");
+            let kind = if lut {
+                length
+                    .is_none_or(|length| is_lut(&file, length, text("format")))
+                    .then(|| ("lut", "text/plain".to_owned()))
+            } else {
+                pm_builtins::media_import::classify(&file)
+                    .filter(|_| length.is_none() || !is_typescript(&file))
+            };
+            let Some((kind, mime)) = kind else {
                 refused.get_or_insert((text("name").unwrap_or(&key).to_owned(), file));
                 continue;
             };
             let bytes = if kind == "model" {
                 // Its textures and buffers go with it, in one packed file.
-                local_length(&path)
+                length
                     .and_then(|_| pm_scene3d::import::path::prepare(&path).ok())
-                    .map(|model| MediaSource::Memory(model.bytes.into()))
+                    .map(|model| {
+                        let mime = pm_builtins::media_import::classify(model.name.as_ref())
+                            .map_or(mime, |(_, mime)| mime);
+                        (MediaSource::Memory(model.bytes.into()), mime)
+                    })
             } else {
-                local_length(&file).map(|length| MediaSource::File {
-                    path: file,
-                    length,
-                    sha256: None,
+                length.map(|length| {
+                    let source = MediaSource::File {
+                        path: file,
+                        length,
+                        sha256: None,
+                    };
+                    (source, mime)
                 })
             };
             match bytes {
-                Some(source) => found.push(MediaEntry {
+                Some((source, mime)) => found.push(MediaEntry {
                     id: id.clone(),
-                    media_type: text("mimeType")
-                        .or_else(|| text("mime"))
-                        .unwrap_or("application/octet-stream")
-                        .into(),
+                    media_type: mime.as_str().into(),
                     revision: MediaEntry::fresh_revision(),
                     source,
                 }),
@@ -2293,6 +2397,31 @@ fn embed_linked_originals(
         plan.embed_original(entry);
     }
     Ok(())
+}
+
+/// Whether a file reads as the LUT its asset says it is.
+fn is_lut(path: &std::path::Path, length: u64, format: Option<&str>) -> bool {
+    length <= pm_color::lut::MAX_FILE_BYTES
+        && std::fs::read_to_string(path).is_ok_and(|text| {
+            pm_color::lut::CubeLut::parse_format(format.unwrap_or("cube"), &text).is_ok()
+        })
+}
+
+/// Whether a `.ts` file is source code: a video transport stream starts each
+/// 188-byte packet with the same byte.
+fn is_typescript(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    const PACKET: usize = 188;
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ts"))
+    {
+        return false;
+    }
+    let mut start = [0; PACKET + 1];
+    !std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut start).is_ok())
+        || start[0] != 0x47
+        || start[PACKET] != 0x47
 }
 
 /// The length of a file whose bytes are on this Mac: a cloud placeholder would

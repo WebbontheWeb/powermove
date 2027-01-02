@@ -6353,6 +6353,7 @@ dependencies = [
  "pm-builtins",
  "pm-captions",
  "pm-code3d",
+ "pm-color",
  "pm-design",
  "pm-exports",
  "pm-ext-history",

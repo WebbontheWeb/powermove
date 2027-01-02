@@ -25,6 +25,7 @@ pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 pm-ext-history = { path = "../ext-history" }
 pm-store-host = { path = "../store-host" }
 pm-model = { path = "../../../../engine/crates/pm-model" }
+pm-color = { path = "../../../../engine/crates/pm-color" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
