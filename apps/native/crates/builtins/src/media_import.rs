@@ -915,7 +915,14 @@ impl Builtins {
             && request.paths.iter().all(|path| path.is_dir())
         {
             let into = request.folder.as_deref();
-            return self.link_folders(document, &request.paths, into, &request.progress, cancel);
+            return self.link_folders(
+                document,
+                profile,
+                &request.paths,
+                into,
+                &request.progress,
+                cancel,
+            );
         }
         let originals = request.originals.clone();
         if let Some(replaced) = request.replace.clone() {

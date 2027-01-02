@@ -45,7 +45,13 @@ pub struct FolderLink {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum FolderSync { Synced, Syncing, NotFound }
+pub enum FolderSync {
+    Synced,
+    Syncing,
+    NotFound,
+    /// The person has not said this project may follow it.
+    NotFollowed,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Folder {

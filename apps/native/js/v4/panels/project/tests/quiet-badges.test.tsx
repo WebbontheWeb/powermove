@@ -44,6 +44,7 @@ for (const selected of [false, true]) {
 for (const [sync, card, listed] of [
   ["Syncing", "Syncing…", "Syncing…"],
   ["NotFound", "Folder not found", "Folder not found"],
+  ["NotFollowed", "Not followed", "Not followed"],
   // A list row's trailing column is the count alone.
   ["Synced", "4 items", "4"],
 ] as const) {

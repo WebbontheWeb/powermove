@@ -1,7 +1,7 @@
 //! One cancellable worker per open document. FSEvents callbacks only enqueue.
-use pm_builtins::linked_folders::{self as linked, Tree};
+use pm_builtins::linked_folders::{self as linked, Approved, Tree};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,6 +22,10 @@ pub struct Sync {
     /// the old one, which belongs to another project, can write nothing.
     /// Weak: it keeps the address from being reused, not the runtime alive.
     runtime: Weak<pm_builtins::Builtins>,
+    /// Folders the worker waits to be allowed to follow.
+    waiting: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+    /// Those the person was asked about since the project was opened.
+    asked: BTreeSet<std::path::PathBuf>,
 }
 impl Drop for Sync {
     fn drop(&mut self) {
@@ -35,6 +39,7 @@ impl Sync {
         &mut self,
         p: &pm_kernel::Published,
         runtime: Arc<pm_builtins::Builtins>,
+        profile: &std::path::Path,
     ) -> bool {
         let folders = p.snapshot.root().and_then(|r| r.get("assetFolders"));
         let same = match (
@@ -54,6 +59,10 @@ impl Sync {
             self.seen = now;
             return changed;
         }
+        // Another project, or this one opened again, asks for itself.
+        if self.document != 0 && self.document != p.snapshot.doc_id {
+            self.asked.clear();
+        }
         self.folders = folders.cloned();
         self.document = p.snapshot.doc_id;
         self.runtime = Arc::downgrade(&runtime);
@@ -69,6 +78,10 @@ impl Sync {
             self.cancel = Some(cancel.clone());
             let changed = self.changed.clone();
             let errors = self.errors.clone();
+            // A new list: the last worker may still be adding to its own.
+            self.waiting = Default::default();
+            let waiting = self.waiting.clone();
+            let profile = profile.to_owned();
             let document = p.snapshot.doc_id;
             if roots.is_empty() {
                 runtime.update_folder_sync(Default::default());
@@ -90,6 +103,8 @@ impl Sync {
                             std::fs::File::open(path).ok().map(|f| (id.clone(), f))
                         })
                         .collect();
+                    let mut approved = Approved::read(&profile);
+                    let mut followed = BTreeSet::new();
                     let mut trees: BTreeMap<String, Tree> = BTreeMap::new();
                     let mut reported = std::collections::BTreeSet::new();
                     let mut events: Option<Vec<linked::watch::Event>> = None;
@@ -115,6 +130,31 @@ impl Sync {
                                 .and_then(directory_path)
                                 .filter(|p| p.is_dir());
                             let path = relocated.as_ref().unwrap_or(original_path);
+                            // A folder nobody here chose is not read.
+                            if let Ok(real) = path.canonicalize() {
+                                if !approved.allows(&real) {
+                                    if !followed.contains(id) {
+                                        if let Ok(mut waiting) = waiting.lock()
+                                            && !waiting.contains(&real)
+                                        {
+                                            waiting.push(real);
+                                        }
+                                        states.insert(
+                                            id.clone(),
+                                            pm_panel_media::FolderSync::NotFollowed,
+                                        );
+                                        continue;
+                                    }
+                                    // One it follows, moved in Finder.
+                                    match Approved::add(&profile, &[real]) {
+                                        Ok(now) => approved = now,
+                                        Err(error) => {
+                                            eprintln!("A moved folder was not recorded: {error}")
+                                        }
+                                    }
+                                }
+                                followed.insert(id.clone());
+                            }
                             let tree = match (&events, trees.get_mut(id)) {
                                 (Some(events), Some(tree)) if tree.root == *path => {
                                     match linked::dirty_dirs(path, events) {
@@ -192,6 +232,52 @@ impl Sync {
         self.seen = now;
         changed
     }
+
+    /// The folders to ask the person about now, each once.
+    fn to_ask(&mut self) -> Vec<std::path::PathBuf> {
+        let waiting = self.waiting.lock().map(|w| w.clone()).unwrap_or_default();
+        let new = waiting.into_iter().filter(|f| self.asked.insert(f.clone()));
+        new.collect()
+    }
+
+    /// Starts again at the next [`update`](Self::update), with what the
+    /// person has allowed by then.
+    fn restart(&mut self) {
+        self.key = None;
+        self.document = 0;
+    }
+}
+
+/// The question before a project follows folders that were not linked on this
+/// Mac. True: Follow.
+fn follow_alert(project: &str, folders: &[std::path::PathBuf]) -> crate::alert::Alert<bool> {
+    use crate::alert::{Alert, Button};
+    const LISTED: usize = 5;
+    let (title, them) = match folders.len() {
+        1 => ("Follow this folder?".to_owned(), "it"),
+        n => (format!("Follow these {n} folders?"), "them"),
+    };
+    let mut list: Vec<_> = folders
+        .iter()
+        .take(LISTED)
+        .map(|folder| folder.display().to_string())
+        .collect();
+    if folders.len() > LISTED {
+        list.push(format!("and {} more", folders.len() - LISTED));
+    }
+    Alert::new(
+        title,
+        format!(
+            "“{project}” is linked to:\n{}\n\nIf you follow {them}, every video, image, sound and \
+             3D model inside is added to the project, and so are new ones. If someone sent you \
+             this project, follow only folders you expect to see here.",
+            list.join("\n")
+        ),
+        vec![
+            Button::new("Not Now", false).default().cancel(),
+            Button::new("Follow", true),
+        ],
+    )
 }
 
 /// An open directory descriptor follows Finder renames and moves on its volume.
@@ -232,7 +318,11 @@ impl crate::session::Controller {
         let Some(p) = self.kernel.published(&session.project) else {
             return;
         };
-        let changed = self.linked_sync.update(&p, runtime);
+        let changed = self.linked_sync.update(&p, runtime, &self.profile);
+        let folders = self.linked_sync.to_ask();
+        if !folders.is_empty() {
+            self.ask_to_follow(&p, folders, cx);
+        }
         if let Ok(mut pending) = self.linked_sync.errors.lock() {
             for message in pending.drain(..) {
                 self.errors.borrow_mut().push("Import", &message);
@@ -244,6 +334,36 @@ impl crate::session::Controller {
             self.refresh_media(cx);
             self.update_builtins(cx);
         }
+    }
+
+    fn ask_to_follow(
+        &mut self,
+        p: &pm_kernel::Published,
+        folders: Vec<std::path::PathBuf>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let name = p.snapshot.root().and_then(|r| r.get("name"));
+        let name = name.and_then(crate::node_string).unwrap_or("This project");
+        let answer = follow_alert(name, &folders).background_sheet(&self.host.borrow().window, cx);
+        let profile = self.profile.clone();
+        cx.spawn(async move |this, cx| {
+            if answer.recv().await != Ok(Some(true)) {
+                return;
+            }
+            let added = cx
+                .background_executor()
+                .spawn(async move { Approved::add(&profile, &folders) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if let Err(error) = added {
+                    v.message = format!("The folder can’t be followed: {error}");
+                    v.errors.borrow_mut().push("Import", &v.message);
+                }
+                v.linked_sync.restart();
+                v.poll_linked_sync(cx);
+            });
+        })
+        .detach();
     }
 }
 
@@ -278,7 +398,8 @@ mod worker_tests {
             )
             .unwrap();
         let mut sync = Sync::default();
-        sync.update(&desk.published(), runtime.clone());
+        Approved::add(dir.path(), &[root.clone()]).unwrap();
+        sync.update(&desk.published(), runtime.clone(), dir.path());
         let wait = |minimum| {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while sync.changed.load(Ordering::Acquire) < minimum {
@@ -294,7 +415,7 @@ mod worker_tests {
         let history = desk.published().history.entries;
         std::fs::remove_file(file).unwrap();
         wait(before + 2);
-        assert!(sync.update(&desk.published(), runtime.clone()));
+        assert!(sync.update(&desk.published(), runtime.clone(), dir.path()));
         assert_eq!(desk.published().history.entries, history);
         let value = desk.published().snapshot.document.to_value().unwrap();
         assert_eq!(value.get("assets").unwrap().as_object().unwrap().len(), 1);
@@ -340,8 +461,9 @@ mod worker_tests {
         // Renamed while the project was closed.
         std::fs::rename(&before, &after).unwrap();
         let mut sync = Sync::default();
-        sync.update(&desk.published(), old.clone());
-        sync.update(&desk.published(), runtime.clone());
+        Approved::add(dir.path(), &[root.clone()]).unwrap();
+        sync.update(&desk.published(), old.clone(), dir.path());
+        sync.update(&desk.published(), runtime.clone(), dir.path());
         let read = || {
             let value = desk.published().snapshot.document.to_value().unwrap();
             let assets = value.get("assets").unwrap().as_object().unwrap();
@@ -361,10 +483,74 @@ mod worker_tests {
         }
         // The same runtime again keeps its worker.
         let cancel = sync.cancel.clone().unwrap();
-        sync.update(&desk.published(), runtime.clone());
+        sync.update(&desk.published(), runtime.clone(), dir.path());
         assert!(!cancel.load(Ordering::Acquire));
         drop(sync);
         old.close();
         runtime.close();
+    }
+
+    /// A received project can name any folder of this Mac.
+    #[test]
+    fn a_folder_nobody_here_chose_is_followed_only_once_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("Private");
+        std::fs::create_dir(&root).unwrap();
+        let picture = crate::mcp_services::png(&[12, 34, 56, 255], 1, 1).unwrap();
+        std::fs::write(root.join("private.png"), &picture).unwrap();
+        // Named through its parent, as a path that only looks approved.
+        let named = root.join("../Private");
+        let desk = crate::parity_tests::Desk::new(
+            serde_json::json!({"id":"p","compId":"c","w":64,"h":64,"fps":30,"dur":1,"layers":[],"assets":{},"assetFolders":{"f_root":{"id":"f_root","name":"Finder","parent":null,"link":{"path":named.to_string_lossy()}}}}),
+        );
+        let runtime = Arc::new(
+            pm_builtins::Builtins::new(desk.kernel(), &desk.session.project, || {}).unwrap(),
+        );
+        let assets = || {
+            let value = desk.published().snapshot.document.to_value().unwrap();
+            value.get("assets").unwrap().as_object().unwrap().len()
+        };
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let mut sync = Sync::default();
+        sync.update(&desk.published(), runtime.clone(), dir.path());
+        let mut asked = vec![];
+        until("nobody was asked", &mut || {
+            asked = sync.to_ask();
+            !asked.is_empty()
+        });
+        assert_eq!(asked, [root.clone()]);
+        // A change inside is not read either, and the question comes once.
+        std::fs::write(root.join("second.png"), &picture).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        sync.update(&desk.published(), runtime.clone(), dir.path());
+        assert!(sync.to_ask().is_empty());
+        assert_eq!(assets(), 0);
+        Approved::add(dir.path(), &asked).unwrap();
+        sync.restart();
+        sync.update(&desk.published(), runtime.clone(), dir.path());
+        until("the allowed folder was not followed", &mut || assets() == 2);
+        drop(sync);
+        runtime.close();
+    }
+
+    #[test]
+    fn the_question_names_the_project_and_its_folders() {
+        let folders: Vec<_> = (0..7).map(|n| format!("/synthetic/{n}").into()).collect();
+        let alert = follow_alert("Received", &folders);
+        assert_eq!(alert.message, "Follow these 7 folders?");
+        assert!(
+            alert
+                .informative
+                .contains("“Received” is linked to:\n/synthetic/0\n")
+        );
+        assert!(alert.informative.contains("/synthetic/4\nand 2 more\n"));
+        assert_eq!(alert.labels(), ["Not Now", "Follow"]);
+        assert!(alert.buttons[0].default, "Return follows nothing");
     }
 }

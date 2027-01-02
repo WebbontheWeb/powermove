@@ -595,6 +595,7 @@ export function ProjectView(props: ProjectViewProps) {
       const count = n ? `${n} ${n === 1 ? "item" : "items"}` : "Empty";
       if (f.folder.sync === "NotFound") return "Folder not found";
       if (f.folder.sync === "Syncing") return "Syncing…";
+      if (f.folder.sync === "NotFollowed") return "Not followed";
       return count;
     }
     if (f.state?.overlay === "Loading…") return "Loading media…";
@@ -687,6 +688,8 @@ export function ProjectView(props: ProjectViewProps) {
           ? "Folder not found"
           : f.folder.sync === "Syncing"
             ? "Syncing…"
+            : f.folder.sync === "NotFollowed"
+              ? "Not followed"
             : f.folder.items
               ? String(f.folder.items)
               : ""

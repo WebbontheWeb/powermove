@@ -2595,7 +2595,7 @@ impl Controller {
             self.follow_frame(frame, cx);
         }
         if let Some(runtime) = self.builtins.runtime.clone() {
-            if self.linked_sync.update(&p, runtime) {
+            if self.linked_sync.update(&p, runtime, &self.profile) {
                 self.media_refresh.retry();
             }
         }

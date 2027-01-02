@@ -511,6 +511,51 @@ pub fn plan(project: &Value, root: &str, tree: &Tree, next_id: &mut dyn FnMut() 
     plan
 }
 
+/// The folders the person linked, or allowed a project to follow, on this Mac.
+/// A project file only says which folder it is linked to, and it can come from
+/// someone else: following a folder nobody here chose would bring what is in
+/// it into a project that is then sent back.
+#[derive(Clone, Debug, Default)]
+pub struct Approved(BTreeSet<PathBuf>);
+
+impl Approved {
+    const FILE: &str = "linked-folders.json";
+
+    pub fn read(profile: &Path) -> Self {
+        let file = std::fs::read(profile.join(Self::FILE)).unwrap_or_default();
+        let saved: Value = serde_json::from_slice(&file).unwrap_or_default();
+        let folders = saved["folders"].as_array().into_iter().flatten();
+        Self(
+            folders
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect(),
+        )
+    }
+
+    /// Whether `folder`, with every link resolved, is an approved one or
+    /// inside one.
+    pub fn allows(&self, folder: &Path) -> bool {
+        folder.ancestors().any(|at| self.0.contains(at))
+    }
+
+    /// Approves folders that have every link resolved. Does I/O.
+    pub fn add(profile: &Path, folders: &[PathBuf]) -> std::io::Result<Self> {
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut approved = Self::read(profile);
+        approved.0.extend(folders.iter().cloned());
+        let folders: Vec<_> = approved.0.iter().filter_map(|f| f.to_str()).collect();
+        let mut file = tempfile::NamedTempFile::new_in(profile)?;
+        std::io::Write::write_all(
+            &mut file,
+            json!({"folders": folders}).to_string().as_bytes(),
+        )?;
+        file.persist(profile.join(Self::FILE))?;
+        Ok(approved)
+    }
+}
+
 /// An asset record for a linked file: what the panel and layers read, the
 /// path it is read from in place, and its identity for following renames.
 pub fn asset_record(path: &Path, folder: &str, s: Stat) -> Result<Value, String> {
@@ -687,6 +732,7 @@ impl Builtins {
     pub(crate) fn link_folders(
         &self,
         document: u64,
+        profile: &Path,
         paths: &[PathBuf],
         into: Option<&str>,
         progress: &crate::media_import::ImportProgress,
@@ -699,6 +745,12 @@ impl Builtins {
                 Some(tree) => trees.push(tree),
                 None => unread.push((base(path), "The folder can’t be read".to_owned())),
             }
+        }
+        // Choosing a folder to link is what approves it. Not recorded: the
+        // person is asked before it is followed.
+        let chosen: Vec<_> = trees.iter().map(|tree| tree.root.clone()).collect();
+        if let Err(error) = Approved::add(profile, &chosen) {
+            eprintln!("Linked folders could not be recorded: {error}");
         }
         let total = trees.iter().map(|tree| tree.files.len()).sum();
         // What was read is kept: a busy project is tried again, its files are not.

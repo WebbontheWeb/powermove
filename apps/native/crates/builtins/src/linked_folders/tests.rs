@@ -688,3 +688,22 @@ fn files_that_exchange_names_follow_their_inodes() {
     assert_eq!(paths[&a], root.join("b.wav"));
     assert_eq!(paths[&b], root.join("a.wav"));
 }
+
+#[test]
+fn approval_covers_a_folder_and_what_is_inside_it() {
+    let profile = tempfile::tempdir().unwrap();
+    let allows = |path: &str| Approved::read(profile.path()).allows(Path::new(path));
+    assert!(!allows("/synthetic/Footage"));
+    Approved::add(profile.path(), &["/synthetic/Footage".into()]).unwrap();
+    Approved::add(profile.path(), &["/synthetic/Stills".into()]).unwrap();
+    for path in [
+        "/synthetic/Footage",
+        "/synthetic/Footage/Day 1",
+        "/synthetic/Stills",
+    ] {
+        assert!(allows(path), "{path}");
+    }
+    for path in ["/synthetic", "/synthetic/Footage 2", "/"] {
+        assert!(!allows(path), "{path}");
+    }
+}

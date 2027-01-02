@@ -251,6 +251,8 @@ test("linked folders say how their link stands, in both views", async () => {
     ["Syncing", "list", "Syncing…"],
     ["NotFound", "grid", "Folder not found"],
     ["NotFound", "list", "Folder not found"],
+    ["NotFollowed", "grid", "Not followed"],
+    ["NotFollowed", "list", "Not followed"],
   ] as const) {
     const row = folder();
     if ("Folder" in row.data) {

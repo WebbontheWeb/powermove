@@ -45,7 +45,7 @@ export interface Asset {
 }
 export interface Folder {
   link?: { path: string } | null;
-  sync?: "Synced" | "Syncing" | "NotFound" | null;
+  sync?: "Synced" | "Syncing" | "NotFound" | "NotFollowed" | null;
   id: string;
   name: string;
   parent: string | null;
